@@ -1,0 +1,13 @@
+# Never bake API keys into the image: pass them as environment variables instead
+.env
+.env.*
+!.env.example
+
+.git
+node_modules
+.DS_Store
+*.log
+deploy/
+docker-compose.yml
+.Rhistory
+**/.Rhistory

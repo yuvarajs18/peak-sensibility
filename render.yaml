@@ -1,0 +1,51 @@
+# Render Blueprint for Peak Sensibility
+# Deploy: Render Dashboard → New → Blueprint → pick this repo.
+# Render asks for each "sync: false" value (your API keys) once; they are never stored in Git.
+
+services:
+  - type: web
+    runtime: docker
+    name: peak-sensibility
+    plan: free                     # 1 copy, sleeps after 15 min idle. Upgrade to starter+ to scale.
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    maxShutdownDelaySeconds: 100   # let answers in progress finish during deploys
+    autoDeployTrigger: commit      # redeploy on every push to the main branch
+    envVars:
+      # --- API keys: Render prompts for these on first deploy ---
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      # Add more later in the dashboard (Environment tab) as you get them:
+      # OPENAI_API_KEY, ANTHROPIC_API_KEY, XAI_API_KEY, PERPLEXITY_API_KEY, DEEPSEEK_API_KEY
+
+      # --- Traffic protection ---
+      - key: WORKERS
+        value: "1"
+      - key: TRUST_PROXY           # proxies in front of the app on Render; checked after first deploy
+        value: "1"
+      - key: RATE_LIMIT_PER_MINUTE # ≈ 5 questions a minute per visitor
+        value: "15"
+      - key: RATE_LIMIT_PER_HOUR   # ≈ 30 questions an hour per visitor
+        value: "90"
+      - key: GLOBAL_DAILY_LIMIT    # whole-site cap on model calls per day, 0 = off
+        value: "0"
+
+# ---------------------------------------------------------------------------
+# To scale later (paid plans): set plan to "starter" or higher, set numInstances: 2
+# (or a "scaling:" block), and add a shared Key Value (Redis) for rate limits:
+#
+#  - type: keyvalue
+#    name: peak-ratelimit
+#    plan: starter
+#    ipAllowList: []               # internal connections only
+#    maxmemoryPolicy: volatile-ttl
+#
+# and in the web service's envVars:
+#      - key: REDIS_URL
+#        fromService:
+#          type: keyvalue
+#          name: peak-ratelimit
+#          property: connectionString
+# ---------------------------------------------------------------------------

@@ -1,0 +1,11 @@
+# Secrets: API keys must never be committed
+.env
+.env.*
+!.env.example
+
+node_modules/
+.DS_Store
+*.log
+
+# Stray editor/R history files
+.Rhistory

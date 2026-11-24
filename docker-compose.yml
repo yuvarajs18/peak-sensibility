@@ -1,0 +1,46 @@
+# Peak Sensibility: load-balanced setup
+#   docker compose up -d --build          → 3 app copies + Redis + Nginx on http://localhost:8080
+#   docker compose up -d --scale app=6    → more copies; Nginx picks them up automatically
+#
+# API keys come from your .env file (it is NOT copied into the image).
+
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      PORT: "3000"
+      WORKERS: "1"                  # one process per container; scale with more containers instead
+      TRUST_PROXY: "1"              # exactly one proxy (Nginx) in front
+      REDIS_URL: redis://redis:6379 # shared rate-limit counts across every copy
+      RATE_LIMIT_PER_MINUTE: "15"   # ≈ 5 questions/minute per visitor
+      RATE_LIMIT_PER_HOUR: "90"     # ≈ 30 questions/hour per visitor
+      GLOBAL_DAILY_LIMIT: "0"       # whole-site cap on model calls per day, 0 = off
+    deploy:
+      replicas: 3
+    restart: unless-stopped
+    stop_grace_period: 100s         # let in-flight answers finish during deploys
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-ttl"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/proxy_common.conf:/etc/nginx/proxy_common.conf:ro
+    depends_on:
+      - app
+    restart: unless-stopped

@@ -1,0 +1,592 @@
+// Peak Sensibility: front end
+// Flow: pick up to 3 models → ask → answers arrive side by side → adopt one →
+// the adopted answer becomes the shared conversation history for follow-ups.
+
+const MAX_MODELS = 3;
+const $ = (sel) => document.querySelector(sel);
+const store = {
+  get: (k, d) => { try { return JSON.parse(localStorage.getItem("ps." + k)) ?? d; } catch { return d; } },
+  set: (k, v) => localStorage.setItem("ps." + k, JSON.stringify(v)),
+};
+const reduceMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const state = {
+  models: [],                                   // [{id, tier, name, vendor, color, model, enabled}]
+  selected: new Set(store.get("selected", [])), // ids to ask (max 3)
+  history: [],                                  // adopted conversation only
+  pending: null,                                // { id, question, answers: {id: {status, text, ms, error}} }
+  pickerOpen: true,
+  profile: store.get("profile", { name: "", email: "", bio: "", style: "", photo: "", since: Date.now() }),
+  stats: store.get("stats", { asked: 0, adopted: {} }),
+  log: store.get("log", []),                    // past questions + adopted answers (shown in the profile panel)
+};
+if (!store.get("profile")) store.set("profile", state.profile);
+
+// ---------- Helpers ----------
+const icon = (name, cls = "i") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const modelById = (id) => state.models.find((m) => m.id === id);
+const initials = (name) => name.trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove("show"), 3500);
+}
+
+function shake(el) {
+  el.classList.remove("shake");
+  void el.offsetWidth; // restart the animation
+  el.classList.add("shake");
+}
+
+// Markdown would eat the backslashes in \[ \] and \( \), so pull the maths out first,
+// render the Markdown, then put the maths back and let KaTeX draw it.
+const MATH_RE = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)[^$\n]+?(?<!\s)\$/g;
+const escapeHTML = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function renderMarkdown(el, text) {
+  const math = [];
+  const md = (text || "").replace(MATH_RE, (m) => `@@MATH${math.push(m) - 1}@@`);
+  const html = marked.parse(md).replace(/@@MATH(\d+)@@/g, (_, i) => escapeHTML(math[i]));
+  el.innerHTML = DOMPurify.sanitize(html);
+  renderMathInElement(el, {
+    delimiters: [
+      { left: "$$", right: "$$", display: true },
+      { left: "\\[", right: "\\]", display: true },
+      { left: "$", right: "$", display: false },
+      { left: "\\(", right: "\\)", display: false },
+    ],
+    throwOnError: false,
+  });
+}
+
+function button(label, cls, onClick, iconName) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "btn " + cls;
+  b.innerHTML = (iconName ? icon(iconName) : "") + "<span></span>";
+  b.querySelector("span").textContent = label;
+  b.onclick = onClick;
+  return b;
+}
+
+function badge(m, size = "") {
+  const b = document.createElement("span");
+  b.className = `mono ${size}`.trim();
+  b.setAttribute("aria-hidden", "true");
+  if (m.logo) {
+    const img = document.createElement("img");
+    img.src = m.logo;
+    img.alt = "";
+    img.width = img.height = 20;
+    img.onerror = () => { b.textContent = m.name[0]; };
+    b.appendChild(img);
+  } else {
+    b.textContent = m.name[0];
+  }
+  return b;
+}
+
+function paintAvatar(el) {
+  const p = state.profile;
+  el.innerHTML = "";
+  if (p.photo) {
+    const img = document.createElement("img");
+    img.src = p.photo;
+    img.alt = "";
+    el.appendChild(img);
+  } else if (p.name.trim()) {
+    el.textContent = initials(p.name);
+  } else {
+    el.innerHTML = icon("user");
+  }
+}
+
+// ---------- Model picker ----------
+function tile(m, i) {
+  const on = state.selected.has(m.id);
+  const t = document.createElement("button");
+  t.type = "button";
+  t.className = "route";
+  t.style.setProperty("--i", i);
+  t.setAttribute("aria-pressed", on);
+  if (!m.enabled) t.setAttribute("aria-disabled", "true");
+  t.innerHTML = `
+    <span class="r-text"><strong></strong><small></small></span>
+    <span class="state">${icon(m.enabled ? "check" : "lock")}</span>`;
+  t.prepend(badge(m));
+  t.querySelector("strong").textContent = m.name;
+  t.querySelector("small").textContent = m.enabled ? m.vendor : "Coming soon";
+  t.setAttribute("aria-label", `${m.name}, ${m.enabled ? m.vendor : "coming soon"}`);
+  t.onclick = () => toggleModel(m, t);
+  return t;
+}
+
+function toggleModel(m, el) {
+  if (!m.enabled) {
+    shake(el);
+    return toast(`${m.name} is coming soon.`);
+  }
+  if (state.selected.has(m.id)) {
+    state.selected.delete(m.id);
+  } else {
+    if (state.selected.size >= MAX_MODELS) {
+      shake(el);
+      return toast(`You can pick up to ${MAX_MODELS} models. Remove one first.`);
+    }
+    state.selected.add(m.id);
+  }
+  store.set("selected", [...state.selected]);
+  renderModels(false);
+  // keep keyboard focus on the same tile after re-render
+  document.querySelector(`.route[data-id="${m.id}"]`)?.focus();
+}
+
+function renderModels(animate = true) {
+  const all = [...state.models].sort((a, b) => b.enabled - a.enabled);
+  for (const [box, list] of [[$("#models"), all]]) {
+    box.classList.toggle("animate", animate);
+    box.innerHTML = "";
+    list.forEach((m, i) => {
+      const t = tile(m, i);
+      t.dataset.id = m.id;
+      const li = document.createElement("li");
+      li.appendChild(t);
+      box.appendChild(li);
+    });
+  }
+
+  const n = state.selected.size;
+  const c = $("#counter");
+  c.textContent = `${n}/${MAX_MODELS}`;
+  c.setAttribute("aria-label", `${n} of ${MAX_MODELS} selected`);
+  c.classList.toggle("full", n === MAX_MODELS);
+  $(".ask-label").textContent = n ? `Ask ${n}` : "Ask";
+  renderPickerMode();
+}
+
+// Before the first question the full grid shows; afterwards it folds into a summary bar.
+const wide = matchMedia("(min-width: 1024px)");
+function renderPickerMode() {
+  const chatStarted = state.history.length > 0 || state.pending;
+  const open = wide.matches || !chatStarted || state.pickerOpen;
+  $("#pickerBody").hidden = !open;
+  $("#pickerSummary").hidden = open;
+  $("#counter").hidden = !open;
+  const toggle = $("#pickerToggle");
+  toggle.hidden = wide.matches || !chatStarted;
+  toggle.textContent = open ? "Done" : "Change";
+  toggle.setAttribute("aria-expanded", open);
+  $("#pickerTitle").textContent = open ? "Choose your routes" : "Your routes";
+
+  const sum = $("#pickerSummary");
+  sum.innerHTML = "";
+  for (const id of state.selected) {
+    const m = modelById(id);
+    if (!m) continue;
+    const pill = document.createElement("span");
+    pill.className = "pill";
+    pill.innerHTML = `<span></span>`;
+    pill.prepend(badge(m, "xs"));
+    pill.lastChild.textContent = m.name;
+    sum.appendChild(pill);
+  }
+}
+wide.addEventListener("change", renderPickerMode);
+$("#pickerToggle").onclick = () => {
+  state.pickerOpen = !state.pickerOpen;
+  renderPickerMode();
+};
+
+// ---------- Empty state ----------
+function renderEmpty() {
+  $("#empty").hidden = state.history.length > 0 || Boolean(state.pending);
+}
+
+// ---------- Conversation ----------
+function renderThread() {
+  const box = $("#thread");
+  box.innerHTML = "";
+  if (state.pending) return;
+  for (const msg of state.history.slice(-2)) {
+    const div = document.createElement("div");
+    div.className = `msg ${msg.role}`;
+    if (msg.role === "assistant") {
+      const m = modelById(msg.by);
+      div.innerHTML = `<div class="tag">Adopted · <span class="who"></span></div><div class="body"></div>`;
+      div.querySelector(".who").textContent = m?.name || msg.by;
+      if (m) div.querySelector(".tag").prepend(badge(m, "xs"));
+      renderMarkdown(div.querySelector(".body"), msg.content);
+    } else {
+      div.textContent = msg.content;
+    }
+    box.appendChild(div);
+  }
+}
+
+function renderAnswers() {
+  const box = $("#answers");
+  const p = state.pending;
+  updateAskButton();
+  if (!p) { box.innerHTML = ""; delete box.dataset.q; return; }
+
+  // Build the question bubble and grid once, then update cards in place
+  if (box.dataset.q !== String(p.id)) {
+    box.innerHTML = "";
+    box.dataset.q = p.id;
+    const q = document.createElement("div");
+    q.className = "msg user";
+    q.textContent = p.question;
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    box.append(q, grid);
+  }
+  const grid = box.querySelector(".grid");
+
+  Object.entries(p.answers).forEach(([id, a], i) => {
+    const m = modelById(id);
+    const card = grid.querySelector(`[data-id="${id}"]`);
+    const key = a.status + (a.v || "");
+    if (card && card.dataset.key === key) return; // nothing changed
+
+    const fresh = document.createElement("article");
+    fresh.className = `card ${a.status}`;
+    fresh.dataset.id = id;
+    fresh.dataset.key = key;
+    fresh.style.setProperty("--i", i);
+    fresh.setAttribute("aria-busy", a.status === "loading");
+    fresh.innerHTML = `
+      <header>
+        <strong></strong>
+        <span class="route-no">ROUTE ${String(i + 1).padStart(2, "0")}</span>
+      </header>
+      <div class="meta"><span class="model"></span><span class="time">${a.ms ? (a.ms / 1000).toFixed(1) + " s" : a.status === "loading" ? "climbing…" : ""}</span></div>
+      <div class="body"></div>
+      <footer></footer>`;
+    fresh.setAttribute("aria-label", `Answer from ${m.name}`);
+    fresh.querySelector("header").prepend(badge(m, "sm"));
+    fresh.querySelector("strong").textContent = m.name;
+    fresh.querySelector(".model").textContent = m.model;
+    const body = fresh.querySelector(".body");
+    const footer = fresh.querySelector("footer");
+
+    if (a.status === "loading") {
+      body.innerHTML = `<div class="progress" aria-hidden="true"><span></span></div><p class="thinking"></p>`;
+      body.querySelector(".thinking").textContent = `${m.name} is writing an answer…`;
+    } else if (a.status === "error") {
+      body.innerHTML = `<div class="error-box">${icon("alert")}<div><strong>${m.name} couldn't answer</strong><p></p></div></div>`;
+      body.querySelector("p").textContent = a.error;
+      footer.append(button("Try again", "line small", () => ask(id), "retry"));
+    } else {
+      body.classList.add("reveal");
+      renderMarkdown(body, a.text);
+      const copy = button("Copy", "line small", async () => {
+        await navigator.clipboard.writeText(a.text);
+        copy.querySelector("use").setAttribute("href", "#i-check");
+        copy.querySelector("span").textContent = "Copied";
+        setTimeout(() => {
+          copy.querySelector("use").setAttribute("href", "#i-copy");
+          copy.querySelector("span").textContent = "Copy";
+        }, 1800);
+      }, "copy");
+      footer.append(
+        copy,
+        button("Retry", "line small", () => ask(id), "retry"),
+        button("Adopt", "primary small", () => adopt(id, fresh), "flag"),
+      );
+      footer.lastChild.setAttribute("aria-label", `Adopt ${m.name}'s answer`);
+    }
+    if (card) { fresh.classList.add("no-enter"); card.replaceWith(fresh); } else grid.appendChild(fresh);
+  });
+}
+
+// Disable the Ask button while answers are still coming in (no double submits)
+function updateAskButton() {
+  const busy = Boolean(state.pending && Object.values(state.pending.answers).some((a) => a.status === "loading"));
+  const b = $("#askBtn");
+  b.disabled = busy;
+  b.setAttribute("aria-busy", busy);
+}
+
+// ---------- Actions ----------
+async function ask(id) {
+  const p = state.pending;
+  p.answers[id] = { status: "loading" };
+  renderAnswers();
+
+  const history = [
+    ...state.history.map(({ role, content }) => ({ role, content })),
+    { role: "user", content: p.question },
+  ];
+  try {
+    const res = await fetch("/api/ask", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: id, history, style: state.profile.style }),
+    });
+    const data = await res.json();
+    if (state.pending !== p) return; // user moved on
+    p.answers[id] = res.ok
+      ? { status: "done", text: data.answer, ms: data.ms, v: Date.now() }
+      : { status: "error", error: data.error || `HTTP ${res.status}` };
+  } catch (err) {
+    if (state.pending !== p) return;
+    p.answers[id] = { status: "error", error: navigator.onLine ? err.message : "You're offline. Reconnect and try again." };
+  }
+  renderAnswers();
+}
+
+function adopt(id, cardEl) {
+  const p = state.pending;
+  state.stats.adopted[id] = (state.stats.adopted[id] || 0) + 1;
+  store.set("stats", state.stats);
+
+  cardEl.classList.add("chosen");
+  cardEl.closest(".grid").querySelectorAll(".card:not(.chosen)").forEach((c) => c.classList.add("dismiss"));
+  setTimeout(() => {
+    state.history.push({ role: "user", content: p.question });
+    state.history.push({ role: "assistant", content: p.answers[id].text, by: id });
+    state.log.unshift({ q: p.question, a: p.answers[id].text.slice(0, 6000), by: id, t: Date.now() });
+    state.log = state.log.slice(0, 50);
+    store.set("log", state.log);
+    state.pending = null;
+    renderThread();
+    renderAnswers();
+    renderEmpty();
+    $("#thread").lastElementChild?.classList.add("arrive");
+    $("#thread").lastElementChild?.scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
+    $("#question").focus({ preventScroll: true });
+    toast(`Adopted ${modelById(id)?.name}'s answer`);
+  }, reduceMotion() ? 0 : 450);
+}
+
+$("#askForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const question = $("#question").value.trim();
+  if (!question) return $("#question").focus();
+  if (!state.selected.size) {
+    state.pickerOpen = true;
+    renderPickerMode();
+    return toast("Pick at least one model first.");
+  }
+  if (state.pending && Object.values(state.pending.answers).some((a) => a.status === "done")
+      && !confirm("You haven't adopted an answer yet. Discard these answers and ask a new question?")) return;
+
+  state.stats.asked++;
+  store.set("stats", state.stats);
+  state.pending = { id: Date.now(), question, answers: {} };
+  state.pickerOpen = false;
+  for (const id of state.selected) state.pending.answers[id] = { status: "loading" };
+  $("#question").value = "";
+  autoGrow();
+  renderPickerMode();
+  renderEmpty();
+  renderThread();
+  renderAnswers();
+  $("#answers").scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
+  for (const id of state.selected) ask(id);
+});
+
+const autoGrow = () => {
+  const q = $("#question");
+  q.style.height = "auto";
+  q.style.height = Math.min(q.scrollHeight, 180) + "px";
+};
+$("#question").addEventListener("input", autoGrow);
+$("#question").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $("#askForm").requestSubmit();
+  }
+});
+
+$("#newChat").onclick = () => {
+  state.history = [];
+  state.pending = null;
+  state.pickerOpen = true;
+  renderThread();
+  renderAnswers();
+  renderPickerMode();
+  renderEmpty();
+  toast("New chat started");
+  $("#question").focus();
+};
+
+// ---------- Profile ----------
+function renderProfile() {
+  const p = state.profile;
+  paintAvatar($("#headerAvatar"));
+  paintAvatar($("#profileAvatar"));
+  $("#pName").textContent = p.name || "Guest";
+  $("#pSince").textContent = "Member since " + new Date(p.since).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  $("#fName").value = p.name;
+  $("#fEmail").value = p.email;
+  $("#fBio").value = p.bio;
+  $("#fStyle").value = p.style;
+  renderStats();
+}
+
+function renderStats() {
+  const { asked, adopted } = state.stats;
+  const total = Object.values(adopted).reduce((a, b) => a + b, 0);
+  const ranked = Object.entries(adopted).sort((a, b) => b[1] - a[1]);
+  $("#sAsked").textContent = asked;
+  $("#sAdopted").textContent = total;
+  $("#sFav").textContent = ranked.length ? modelById(ranked[0][0])?.name || ranked[0][0] : "—";
+
+  const bars = $("#bars");
+  bars.innerHTML = ranked.length ? "" : `<p class="muted">Adopt a few answers to see which AI you trust most.</p>`;
+  for (const [id, n] of ranked) {
+    const m = modelById(id);
+    const row = document.createElement("div");
+    row.className = "bar";
+    row.setAttribute("role", "listitem");
+    row.style.setProperty("--w", `${Math.round((n / total) * 100)}%`);
+    row.innerHTML = `<span class="b-name"></span><span class="b-track" aria-hidden="true"><span class="b-fill"></span></span><span class="b-n"></span>`;
+    row.querySelector(".b-name").textContent = m?.name || id;
+    row.querySelector(".b-n").textContent = n;
+    row.setAttribute("aria-label", `${m?.name || id}: ${n} adopted`);
+    bars.appendChild(row);
+  }
+}
+
+function renderHistory() {
+  const box = $("#history");
+  box.innerHTML = "";
+  $("#clearHistory").hidden = state.log.length === 0;
+  if (!state.log.length) {
+    box.innerHTML = `<p class="muted">Questions you've answered will be saved here.</p>`;
+    return;
+  }
+  for (const item of state.log) {
+    const m = modelById(item.by);
+    const d = document.createElement("details");
+    d.className = "h-item";
+    d.innerHTML = `<summary><span class="h-q"></span><span class="h-meta"></span></summary><div class="body"></div>`;
+    d.querySelector(".h-q").textContent = item.q;
+    d.querySelector(".h-meta").textContent = `${m?.name || item.by} · ${new Date(item.t).toLocaleDateString(undefined, { day: "numeric", month: "short" })}`;
+    d.addEventListener("toggle", () => { if (d.open && !d.dataset.done) { renderMarkdown(d.querySelector(".body"), item.a); d.dataset.done = 1; } });
+    box.appendChild(d);
+  }
+}
+$("#clearHistory").onclick = () => {
+  if (!confirm("Delete your saved question history? This can't be undone.")) return;
+  state.log = [];
+  store.set("log", state.log);
+  renderHistory();
+  toast("History cleared");
+};
+
+// Drawer: opens as a dialog, traps Tab focus inside, returns focus to the avatar on close
+let lastFocus = null;
+function openProfile() {
+  lastFocus = document.activeElement;
+  renderProfile();
+  renderHistory();
+  $("#drawer").hidden = false;
+  $("#drawer").classList.remove("closing");
+  $("#overlay").hidden = false;
+  $("#profileBtn").setAttribute("aria-expanded", "true");
+  $("#closeProfile").focus();
+}
+function closeProfile() {
+  const d = $("#drawer");
+  if (d.hidden) return;
+  $("#profileBtn").setAttribute("aria-expanded", "false");
+  $("#overlay").hidden = true;
+  const done = () => { d.hidden = true; d.classList.remove("closing"); };
+  if (reduceMotion()) done();
+  else { d.classList.add("closing"); setTimeout(done, 240); }
+  (lastFocus || $("#profileBtn")).focus();
+}
+$("#profileBtn").onclick = openProfile;
+$("#closeProfile").onclick = closeProfile;
+$("#overlay").onclick = closeProfile;
+document.addEventListener("keydown", (e) => {
+  if ($("#drawer").hidden) return;
+  if (e.key === "Escape") return closeProfile();
+  if (e.key !== "Tab") return;
+  const f = [...$("#drawer").querySelectorAll("button, input, select, textarea")].filter((el) => !el.disabled);
+  const first = f[0], last = f[f.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
+
+// Validate email when the user leaves the field, not on every keystroke
+function checkEmail() {
+  const input = $("#fEmail");
+  const bad = input.value.trim() !== "" && !input.checkValidity();
+  input.setAttribute("aria-invalid", bad);
+  $("#emailErr").hidden = !bad;
+  return !bad;
+}
+$("#fEmail").addEventListener("blur", checkEmail);
+
+$("#profileForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (!checkEmail()) return $("#fEmail").focus();
+  Object.assign(state.profile, {
+    name: $("#fName").value.trim(),
+    email: $("#fEmail").value.trim(),
+    bio: $("#fBio").value.trim(),
+    style: $("#fStyle").value,
+  });
+  store.set("profile", state.profile);
+  renderProfile();
+  toast("Profile saved");
+});
+
+// Photo: shrink to 160px so it fits comfortably in local storage
+$("#photoInput").addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const img = new Image();
+  img.onload = () => {
+    const size = 160, c = document.createElement("canvas");
+    c.width = c.height = size;
+    const s = Math.min(img.width, img.height);
+    c.getContext("2d").drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, size, size);
+    state.profile.photo = c.toDataURL("image/jpeg", 0.85);
+    store.set("profile", state.profile);
+    renderProfile();
+    URL.revokeObjectURL(img.src);
+    toast("Photo updated");
+  };
+  img.onerror = () => toast("That file isn't an image we can read. Try a JPG or PNG.");
+  img.src = URL.createObjectURL(file);
+});
+
+$("#resetStats").onclick = () => {
+  if (!confirm("Reset your question and adoption stats? This can't be undone.")) return;
+  state.stats = { asked: 0, adopted: {} };
+  store.set("stats", state.stats);
+  renderStats();
+  toast("Stats reset");
+};
+
+// ---------- Boot ----------
+(async () => {
+  renderProfile();
+  if (location.protocol === "file:") {
+    $("#models").innerHTML = `<p class="warn">Don't open this file directly. Run <code>npm start</code>, then open <a href="http://localhost:3000">http://localhost:3000</a>.</p>`;
+    return;
+  }
+  try {
+    state.models = await fetch("/api/models").then((r) => r.json());
+  } catch {
+    $("#models").innerHTML = `<p class="warn">Can't reach the server. Check that <code>npm start</code> is running, then reload.</p>`;
+    return;
+  }
+
+  // Keep only valid saved picks; otherwise preselect the first 3 models that work
+  const usable = new Set(state.models.filter((m) => m.enabled).map((m) => m.id));
+  state.selected = new Set([...state.selected].filter((id) => usable.has(id)).slice(0, MAX_MODELS));
+  if (!state.selected.size) state.models.filter((m) => m.enabled).slice(0, MAX_MODELS).forEach((m) => state.selected.add(m.id));
+  store.set("selected", [...state.selected]);
+  renderModels(true);
+  renderEmpty();
+
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+})();

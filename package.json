@@ -1,0 +1,10 @@
+{
+  "name": "peak-sensibility",
+  "version": "0.1.0",
+  "description": "Ask Claude, ChatGPT, Gemini and more at once — compare their styles and adopt the answer you like.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": { "node": ">=20.11" }
+}
