@@ -50,85 +50,195 @@ const STYLES = {
 };
 const systemFor = (style) => (STYLES[style] ? `${SYSTEM_PROMPT}\n${STYLES[style]}` : SYSTEM_PROMPT);
 
-// ---------- Provider adapters ----------
-// Each adapter takes (model, history) where history = [{role:"user"|"assistant", content}]
-// and returns the answer text.
+// ---------- Provider adapters (streaming) ----------
+// Every adapter has the same shape:
+//   (model, history, system, onDelta, signal) => Promise<full answer text>
+// history = [{role:"user"|"assistant", content}]; onDelta(text) is called for each new chunk.
 
-async function callAnthropic(model, history, system) {
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": process.env.ANTHROPIC_API_KEY,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({ model, max_tokens: MAX_TOKENS, system, messages: history }),
-  });
-  const data = await parse(res);
-  return data.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+// Reads a Server-Sent Events response and yields each "data:" payload
+async function* sseData(res) {
+  const decoder = new TextDecoder();
+  let buf = "";
+  for await (const chunk of res.body) {
+    buf += decoder.decode(chunk, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, nl).replace(/\r$/, "");
+      buf = buf.slice(nl + 1);
+      if (line.startsWith("data:")) yield line.slice(5).trim();
+    }
+  }
 }
 
-// Works for OpenAI and any OpenAI-compatible API (xAI Grok, DeepSeek, ...)
-function openAICompatible(baseUrl, keyEnv, maxTokens) {
-  return async (model, history, system) => {
+// Turns a provider's error into a message that is safe to show the public.
+// Provider messages can contain account/organisation IDs, billing links or key hints,
+// so visitors get a plain sentence and the full detail only goes to the server log.
+async function failure(res) {
+  const text = await res.text();
+  let detail = text.slice(0, 500);
+  try { const j = JSON.parse(text); detail = j.error?.message || j.message || j.detail || detail; } catch {}
+  const publicMsg = {
+    400: "This model couldn't handle that request. Try rephrasing your question.",
+    429: "This model is busy right now. Try again in a minute or pick another model.",
+    500: "This model had a problem answering. Try again in a moment.",
+    503: "This model is overloaded right now. Try again shortly or pick another model.",
+  }[res.status] || "This model is temporarily unavailable. Try another model or try again later.";
+  console.error(`[provider] ${res.status} from ${new URL(res.url).host}: ${detail}`);
+  const err = new Error(publicMsg);
+  err.status = res.status;
+  return err;
+}
+
+// OpenAI and every OpenAI-compatible API: OpenRouter, Groq, xAI, DeepSeek, Mistral, Perplexity…
+function openAICompatible(baseUrl, keyEnv, { maxTokens = MAX_TOKENS, tokenParam = "max_tokens", headers = {} } = {}) {
+  return async (model, history, system, onDelta, signal) => {
     const res = await fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-      headers: { "content-type": "application/json", authorization: `Bearer ${process.env[keyEnv]}` },
-      body: JSON.stringify({ model, ...(maxTokens && { max_tokens: maxTokens }), messages: [{ role: "system", content: system }, ...history] }),
+      signal,
+      headers: { "content-type": "application/json", authorization: `Bearer ${process.env[keyEnv]}`, ...headers },
+      body: JSON.stringify({ model, stream: true, [tokenParam]: maxTokens, messages: [{ role: "system", content: system }, ...history] }),
     });
-    const data = await parse(res);
-    return data.choices[0].message.content;
+    if (!res.ok) throw await failure(res);
+    let full = "";
+    for await (const data of sseData(res)) {
+      if (data === "[DONE]") break;
+      let j; try { j = JSON.parse(data); } catch { continue; }
+      if (j.error) { console.error(`[provider] stream error: ${j.error.message}`); throw new Error("This model stopped part-way through. Try again or pick another model."); }
+      const t = j.choices?.[0]?.delta?.content;
+      if (t) { full += t; onDelta(t); }
+    }
+    return full;
   };
 }
 
-async function callGemini(model, history, system) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+async function callAnthropic(model, history, system, onDelta, signal) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    signal,
+    headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
+    body: JSON.stringify({ model, max_tokens: MAX_TOKENS, system, messages: history, stream: true }),
+  });
+  if (!res.ok) throw await failure(res);
+  let full = "";
+  for await (const data of sseData(res)) {
+    let j; try { j = JSON.parse(data); } catch { continue; }
+    if (j.type === "error") { console.error(`[provider] Claude stream error: ${j.error?.message}`); throw new Error("Claude stopped part-way through. Try again or pick another model."); }
+    if (j.type === "content_block_delta" && j.delta?.type === "text_delta") { full += j.delta.text; onDelta(j.delta.text); }
+  }
+  return full;
+}
+
+async function geminiOnce(model, history, system, onDelta, signal) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
   const res = await fetch(url, {
     method: "POST",
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal,
     headers: { "content-type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: system }] },
       contents: history.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+      generationConfig: { maxOutputTokens: MAX_TOKENS },
     }),
   });
-  const data = await parse(res);
-  return (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+  if (!res.ok) throw await failure(res);
+  let full = "";
+  for await (const data of sseData(res)) {
+    let j; try { j = JSON.parse(data); } catch { continue; }
+    const t = (j.candidates?.[0]?.content?.parts || []).map((x) => x.text || "").join("");
+    if (t) { full += t; onDelta(t); }
+  }
+  return full;
 }
 
-async function parse(res) {
-  const text = await res.text();
-  if (!res.ok) {
-    // Pull out the provider's human-readable message instead of the raw JSON
-    let msg = text.slice(0, 300);
-    try { const j = JSON.parse(text); msg = j.error?.message || j.message || j.detail || msg; } catch {}
-    const hint = { 401: "The API key was rejected. Check it in .env.", 429: "Rate limit reached. Wait a minute and try again.", 503: "The model is overloaded right now. Try again shortly." }[res.status];
-    throw new Error(hint ? `${hint} (${msg})` : `Error ${res.status}: ${msg}`);
+// Google's free tier has small per-model daily quotas (e.g. 20 requests/day) and is often
+// "overloaded" (Google can hold a request ~30s before saying so). Each model has its own
+// quota, so if one is out, overloaded, or silent for GEMINI_FIRST_TEXT_MS, we try the next,
+// but only if nothing has been shown to the visitor yet.
+const GEMINI_FIRST_TEXT_MS = Number(process.env.GEMINI_FIRST_TEXT_MS || 12000);
+const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS || "gemini-flash-latest,gemini-3.5-flash-lite,gemini-3.1-flash-lite")
+  .split(",").map((m) => m.trim()).filter(Boolean);
+
+async function callGemini(model, history, system, onDelta, signal) {
+  const chain = [...new Set([model, ...GEMINI_FALLBACKS])];
+  let lastErr;
+  for (const [i, m] of chain.entries()) {
+    const isLast = i === chain.length - 1;
+    let started = false;
+    const slow = new AbortController();
+    const timer = isLast ? null : setTimeout(() => slow.abort(Object.assign(new Error("no answer yet"), { status: "slow" })), GEMINI_FIRST_TEXT_MS);
+    try {
+      return await geminiOnce(m, history, system, (t) => {
+        if (!started) { started = true; clearTimeout(timer); }
+        onDelta(t);
+      }, AbortSignal.any([signal, slow.signal]));
+    } catch (err) {
+      lastErr = slow.signal.aborted ? slow.signal.reason : err;
+      const retryable = slow.signal.aborted || [404, 429, 500, 503].includes(err.status);
+      if (started || !retryable || signal.aborted || isLast) throw err;
+      console.warn(`[gemini] ${m} ${slow.signal.aborted ? `silent for ${GEMINI_FIRST_TEXT_MS / 1000}s` : `unavailable (${err.status})`}, trying ${chain[i + 1]}`);
+    } finally {
+      clearTimeout(timer);
+    }
   }
-  return JSON.parse(text);
+  throw lastErr;
 }
+
+// One OpenRouter key reaches almost every model. Used whenever a company's own key isn't set.
+const callOpenRouter = openAICompatible("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", {
+  headers: { "X-Title": "Peak Sensibility", ...(process.env.PUBLIC_URL && { "HTTP-Referer": process.env.PUBLIC_URL }) },
+});
 
 // ---------- Model roster ----------
-// tier "main": the 7 headline models, always listed (greyed out in the app until a key is added)
-// tier "free": extra free models, listed only when their key is present
+// Each model uses its company's own key when set ("direct"), otherwise OpenRouter ("or").
+// Defaults favour fast, low-cost versions so a free public app stays affordable.
+// Override any model with an env var, e.g. OR_CLAUDE=anthropic/claude-sonnet-5.5 or CLAUDE_MODEL=...
+const env = process.env;
 const PROVIDERS = [
-  { id: "chatgpt", logo: "/logos/openai.svg",    tier: "main", name: "ChatGPT",    vendor: "OpenAI",     color: "#10a37f", keyEnv: "OPENAI_API_KEY",     model: process.env.OPENAI_MODEL     || "gpt-5",               call: openAICompatible("https://api.openai.com/v1", "OPENAI_API_KEY") },
-  { id: "claude", logo: "/logos/claude.svg",     tier: "main", name: "Claude",     vendor: "Anthropic",  color: "#d97757", keyEnv: "ANTHROPIC_API_KEY",  model: process.env.CLAUDE_MODEL     || "claude-opus-5-5",     call: callAnthropic },
-  { id: "gemini", logo: "/logos/gemini.svg",     tier: "main", name: "Gemini",     vendor: "Google",     color: "#4285f4", keyEnv: "GEMINI_API_KEY",     model: process.env.GEMINI_MODEL     || "gemini-flash-latest", call: callGemini },
-  { id: "grok", logo: "/logos/grok.svg",       tier: "main", name: "Grok",       vendor: "xAI",        color: "#a1a1aa", keyEnv: "XAI_API_KEY",        model: process.env.GROK_MODEL       || "grok-4",              call: openAICompatible("https://api.x.ai/v1", "XAI_API_KEY") },
-  { id: "perplexity", logo: "/logos/perplexity.svg", tier: "main", name: "Perplexity", vendor: "Perplexity", color: "#20b8cd", keyEnv: "PERPLEXITY_API_KEY", model: process.env.PERPLEXITY_MODEL || "sonar",               call: openAICompatible("https://api.perplexity.ai", "PERPLEXITY_API_KEY") },
-  { id: "deepseek", logo: "/logos/deepseek.svg",   tier: "main", name: "DeepSeek",   vendor: "DeepSeek",   color: "#4d6bfe", keyEnv: "DEEPSEEK_API_KEY",   model: process.env.DEEPSEEK_MODEL   || "deepseek-chat",       call: openAICompatible("https://api.deepseek.com/v1", "DEEPSEEK_API_KEY") },
-  // Ollama runs on your own computer, no key needed: enabled when OLLAMA_MODEL is set
-  { id: "ollama", logo: "/logos/ollama.svg",     tier: "main", name: "Ollama",     vendor: "Local",      color: "#e5e5e5", keyEnv: "OLLAMA_MODEL",       model: process.env.OLLAMA_MODEL     || "llama3.2",            call: openAICompatible("http://localhost:11434/v1", "OLLAMA_MODEL") },
-  // --- Free extras ---
-  { id: "groq", logo: "/logos/openai.svg",       tier: "free", name: "GPT-OSS",    vendor: "OpenAI · open model", color: "#f55036", keyEnv: "GROQ_API_KEY",      model: process.env.GROQ_MODEL       || "openai/gpt-oss-120b", call: openAICompatible("https://api.groq.com/openai/v1", "GROQ_API_KEY") },
-  { id: "qwen", logo: "/logos/qwen.svg",       tier: "free", name: "Qwen",       vendor: "Alibaba", color: "#615ced", keyEnv: "GROQ_API_KEY",      model: process.env.QWEN_MODEL       || "qwen/qwen3.8-27b",    call: openAICompatible("https://api.groq.com/openai/v1", "GROQ_API_KEY", 1000) },
-  { id: "mistral", logo: "/logos/mistral.svg",    tier: "free", name: "Mistral",    vendor: "Mistral AI", color: "#fa520f", keyEnv: "MISTRAL_API_KEY", model: process.env.MISTRAL_MODEL   || "mistral-small-latest", call: openAICompatible("https://api.mistral.ai/v1", "MISTRAL_API_KEY") },
-  { id: "openrouter", logo: "/logos/openrouter.svg", tier: "free", name: "OpenRouter", vendor: "OpenRouter", color: "#6467f2", keyEnv: "OPENROUTER_API_KEY", model: process.env.OPENROUTER_MODEL || "deepseek/deepseek-chat-v3-0324:free", call: openAICompatible("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY") },
+  { id: "chatgpt",    name: "ChatGPT",    vendor: "OpenAI",     logo: "/logos/openai.svg",
+    direct: { keyEnv: "OPENAI_API_KEY", model: env.OPENAI_MODEL || "gpt-6-luna", call: openAICompatible("https://api.openai.com/v1", "OPENAI_API_KEY", { tokenParam: "max_completion_tokens" }) },
+    or: env.OR_CHATGPT || "openai/gpt-6-luna" },
+  { id: "claude",     name: "Claude",     vendor: "Anthropic",  logo: "/logos/claude.svg",
+    direct: { keyEnv: "ANTHROPIC_API_KEY", model: env.CLAUDE_MODEL || "claude-haiku-5-5", call: callAnthropic },
+    or: env.OR_CLAUDE || "anthropic/claude-haiku-5.5" },
+  { id: "gemini",     name: "Gemini",     vendor: "Google",     logo: "/logos/gemini.svg",
+    direct: { keyEnv: "GEMINI_API_KEY", model: env.GEMINI_MODEL || "gemini-flash-lite-latest", call: callGemini },
+    or: env.OR_GEMINI || "google/gemini-3.5-flash-lite" },
+  { id: "grok",       name: "Grok",       vendor: "xAI",        logo: "/logos/grok.svg",
+    direct: { keyEnv: "XAI_API_KEY", model: env.GROK_MODEL || "grok-4.3", call: openAICompatible("https://api.x.ai/v1", "XAI_API_KEY") },
+    or: env.OR_GROK || "x-ai/grok-4.3" },
+  { id: "perplexity", name: "Perplexity", vendor: "Searches the web", logo: "/logos/perplexity.svg",
+    direct: { keyEnv: "PERPLEXITY_API_KEY", model: env.PERPLEXITY_MODEL || "sonar", call: openAICompatible("https://api.perplexity.ai", "PERPLEXITY_API_KEY") },
+    or: env.OR_PERPLEXITY || "perplexity/sonar" },
+  { id: "deepseek",   name: "DeepSeek",   vendor: "DeepSeek",   logo: "/logos/deepseek.svg",
+    direct: { keyEnv: "DEEPSEEK_API_KEY", model: env.DEEPSEEK_MODEL || "deepseek-chat", call: openAICompatible("https://api.deepseek.com/v1", "DEEPSEEK_API_KEY") },
+    or: env.OR_DEEPSEEK || "deepseek/deepseek-v4.1-flash" },
+  { id: "llama",      name: "Llama",      vendor: "Meta",       logo: null,
+    or: env.OR_LLAMA || "meta-llama/llama-4-maverick" },
+  { id: "qwen",       name: "Qwen",       vendor: "Alibaba",    logo: "/logos/qwen.svg",
+    direct: { keyEnv: "GROQ_API_KEY", model: env.QWEN_MODEL || "qwen/qwen3.8-27b", call: openAICompatible("https://api.groq.com/openai/v1", "GROQ_API_KEY", { maxTokens: 1000 }) },
+    or: env.OR_QWEN || "qwen/qwen3.8-flash" },
+  { id: "mistral",    name: "Mistral",    vendor: "Mistral AI", logo: "/logos/mistral.svg",
+    direct: { keyEnv: "MISTRAL_API_KEY", model: env.MISTRAL_MODEL || "mistral-small-latest", call: openAICompatible("https://api.mistral.ai/v1", "MISTRAL_API_KEY") },
+    or: env.OR_MISTRAL || "mistralai/mistral-small-2603" },
+  { id: "kimi",       name: "Kimi",       vendor: "Moonshot AI", logo: null,
+    or: env.OR_KIMI || "moonshotai/kimi-k2.6" },
+  { id: "glm",        name: "GLM",        vendor: "Zhipu AI",   logo: null,
+    or: env.OR_GLM || "z-ai/glm-5.3-flash" },
+  { id: "gptoss",     name: "GPT-OSS",    vendor: "OpenAI · open model", logo: "/logos/openai.svg",
+    direct: { keyEnv: "GROQ_API_KEY", model: env.GROQ_MODEL || "openai/gpt-oss-120b", call: openAICompatible("https://api.groq.com/openai/v1", "GROQ_API_KEY") },
+    or: env.OR_GPTOSS || "openai/gpt-oss-120b" },
+  // Ollama runs on the server's own machine: only listed when OLLAMA_MODEL is set
+  { id: "ollama",     name: "Ollama",     vendor: "Local",      logo: "/logos/ollama.svg", hiddenUnlessReady: true,
+    direct: { keyEnv: "OLLAMA_MODEL", model: env.OLLAMA_MODEL || "llama3.2", call: openAICompatible("http://localhost:11434/v1", "OLLAMA_MODEL") } },
 ];
-const enabled = () => PROVIDERS.filter((p) => process.env[p.keyEnv]);
+
+// Which route a model takes right now: its own key, OpenRouter, or none
+function route(p) {
+  if (p.direct && env[p.direct.keyEnv]) return { via: "direct", model: p.direct.model, call: p.direct.call };
+  if (p.or && env.OPENROUTER_API_KEY) return { via: "openrouter", model: p.or, call: callOpenRouter };
+  return null;
+}
+const enabled = () => PROVIDERS.filter((p) => route(p));
 
 // ---------- HTTP server ----------
 const MIME = {
@@ -191,9 +301,12 @@ function startServer() {
       }
 
       if (req.method === "GET" && req.url === "/api/models") {
-        const list = PROVIDERS.filter((p) => p.tier === "main" || process.env[p.keyEnv]);
-        return sendJSON(res, 200, list.map(({ id, logo, tier, name, vendor, color, model, keyEnv }) =>
-          ({ id, logo, tier, name, vendor, color, model, enabled: Boolean(process.env[keyEnv]) })));
+        const list = PROVIDERS.filter((p) => !p.hiddenUnlessReady || route(p));
+        res.setHeader("cache-control", "public, max-age=60");
+        return sendJSON(res, 200, list.map((p) => {
+          const r = route(p);
+          return { id: p.id, name: p.name, vendor: p.vendor, logo: p.logo, enabled: Boolean(r), model: r?.model || p.or || p.direct?.model, via: r?.via || null };
+        }));
       }
 
       // POST /api/ask  { provider: "claude", history: [{role, content}, ...], style?: "concise" }
@@ -212,17 +325,42 @@ function startServer() {
         }
 
         const { provider, history, style } = await readBody(req);
-        const p = enabled().find((x) => x.id === provider);
-        if (!p) return sendJSON(res, 400, { error: `Model "${provider}" is not available yet.` });
+        const p = PROVIDERS.find((x) => x.id === provider);
+        const r = p && route(p);
+        if (!r) return sendJSON(res, 400, { error: `${p?.name || "This model"} is not available yet.` });
         if (!Array.isArray(history) || history.length === 0 || history.length > 60) return sendJSON(res, 400, { error: "history is required" });
+
+        // Stream the answer: event "delta" for each chunk, then "done" or "error"
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          "x-accel-buffering": "no",          // tell Nginx not to hold the stream back
+          connection: "keep-alive",
+        });
+        const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        send("start", { model: r.model, via: r.via });
+
+        // Stop paying for an answer nobody is reading: cancel upstream if the visitor leaves
+        const ctrl = new AbortController();
+        res.on("close", () => { if (!res.writableEnded) ctrl.abort(new Error("client left")); });
+        const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(TIMEOUT_MS)]);
         const started = Date.now();
+        let firstMs = null;
         try {
-          const answer = await p.call(p.model, history, systemFor(style));
-          return sendJSON(res, 200, { answer, ms: Date.now() - started });
+          await r.call(r.model, history, systemFor(style), (t) => {
+            if (firstMs === null) firstMs = Date.now() - started;
+            send("delta", { t });
+          }, signal);
+          send("done", { ms: Date.now() - started, firstMs });
         } catch (err) {
-          const msg = err.name === "TimeoutError" ? `${p.name} did not answer within ${TIMEOUT_MS / 1000}s. Try again or pick another model.` : err.message;
-          return sendJSON(res, 502, { error: msg });
+          if (ctrl.signal.aborted) return; // visitor left; nothing to send
+          const known = err.status || err.name === "TimeoutError";
+          if (!known) console.error(`[provider] ${p.name} failed: ${err.message}`);
+          const msg = err.name === "TimeoutError" ? `${p.name} did not answer within ${TIMEOUT_MS / 1000}s. Try again or pick another model.`
+            : known ? err.message : `${p.name} couldn't be reached right now. Try again or pick another model.`;
+          send("error", { error: msg });
         }
+        return res.end();
       }
 
       // Static files
@@ -247,7 +385,7 @@ function startServer() {
     const list = enabled();
     console.log(`\n  ⛰  Peak Sensibility running at http://localhost:${PORT}`);
     console.log(list.length
-      ? `  Models enabled: ${list.map((p) => `${p.name} (${p.model})`).join(", ")}`
+      ? `  Models ready: ${list.map((p) => `${p.name} (${route(p).via === "openrouter" ? "via OpenRouter" : route(p).model})`).join(", ")}`
       : "  ⚠  No API keys found. Copy .env.example to .env and add at least one key.");
     console.log(`  Workers: ${WORKERS} · Rate limit store: ${limiter.kind} · Trusted proxies: ${TRUST_PROXY}\n`);
   });

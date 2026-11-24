@@ -1,6 +1,6 @@
 // Service worker: lets the app install on phones (needed for the Play Store wrapper)
 // and opens instantly by caching the app shell. AI answers are never cached.
-const CACHE = "peak-sensibility-v8";
+const CACHE = "peak-sensibility-v9";
 const SHELL = ["/", "/style.css", "/app.js", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (e) => {

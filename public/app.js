@@ -21,6 +21,16 @@ const state = {
   log: store.get("log", []),                    // past questions + adopted answers (shown in the profile panel)
 };
 if (!store.get("profile")) store.set("profile", state.profile);
+// GPT-OSS used to be stored under the id "groq": carry old stats and history over
+if (state.stats.adopted.groq) {
+  state.stats.adopted.gptoss = (state.stats.adopted.gptoss || 0) + state.stats.adopted.groq;
+  delete state.stats.adopted.groq;
+  store.set("stats", state.stats);
+}
+if (state.log.some((x) => x.by === "groq")) {
+  state.log.forEach((x) => { if (x.by === "groq") x.by = "gptoss"; });
+  store.set("log", state.log);
+}
 
 // ---------- Helpers ----------
 const icon = (name, cls = "i") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
@@ -256,13 +266,13 @@ function renderAnswers() {
     fresh.dataset.id = id;
     fresh.dataset.key = key;
     fresh.style.setProperty("--i", i);
-    fresh.setAttribute("aria-busy", a.status === "loading");
+    fresh.setAttribute("aria-busy", a.status === "loading" || a.status === "streaming");
     fresh.innerHTML = `
       <header>
         <strong></strong>
         <span class="route-no">ROUTE ${String(i + 1).padStart(2, "0")}</span>
       </header>
-      <div class="meta"><span class="model"></span><span class="time">${a.ms ? (a.ms / 1000).toFixed(1) + " s" : a.status === "loading" ? "climbing…" : ""}</span></div>
+      <div class="meta"><span class="model"></span><span class="time">${a.ms ? (a.ms / 1000).toFixed(1) + " s" : a.status === "loading" ? "connecting…" : a.status === "streaming" ? "writing…" : ""}</span></div>
       <div class="body"></div>
       <footer></footer>`;
     fresh.setAttribute("aria-label", `Answer from ${m.name}`);
@@ -272,7 +282,9 @@ function renderAnswers() {
     const body = fresh.querySelector(".body");
     const footer = fresh.querySelector("footer");
 
-    if (a.status === "loading") {
+    if (a.status === "streaming") {
+      renderMarkdown(body, a.text);
+    } else if (a.status === "loading") {
       body.innerHTML = `<div class="progress" aria-hidden="true"><span></span></div><p class="thinking"></p>`;
       body.querySelector(".thinking").textContent = `${m.name} is writing an answer…`;
     } else if (a.status === "error") {
@@ -304,7 +316,7 @@ function renderAnswers() {
 
 // Disable the Ask button while answers are still coming in (no double submits)
 function updateAskButton() {
-  const busy = Boolean(state.pending && Object.values(state.pending.answers).some((a) => a.status === "loading"));
+  const busy = Boolean(state.pending && Object.values(state.pending.answers).some((a) => a.status === "loading" || a.status === "streaming"));
   const b = $("#askBtn");
   b.disabled = busy;
   b.setAttribute("aria-busy", busy);
@@ -313,29 +325,73 @@ function updateAskButton() {
 // ---------- Actions ----------
 async function ask(id) {
   const p = state.pending;
-  p.answers[id] = { status: "loading" };
+  p.answers[id] = { status: "loading", text: "" };
   renderAnswers();
 
   const history = [
     ...state.history.map(({ role, content }) => ({ role, content })),
     { role: "user", content: p.question },
   ];
+  const set = (val) => { if (state.pending === p) { p.answers[id] = val; renderAnswers(); } };
   try {
     const res = await fetch("/api/ask", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ provider: id, history, style: state.profile.style }),
+      signal: p.ctrl.signal,
     });
-    const data = await res.json();
-    if (state.pending !== p) return; // user moved on
-    p.answers[id] = res.ok
-      ? { status: "done", text: data.answer, ms: data.ms, v: Date.now() }
-      : { status: "error", error: data.error || `HTTP ${res.status}` };
+    // Errors (rate limit, unknown model…) come back as plain JSON
+    if (!res.ok || !(res.headers.get("content-type") || "").includes("text/event-stream")) {
+      const data = await res.json().catch(() => ({}));
+      return set({ status: "error", error: data.error || `HTTP ${res.status}` });
+    }
+    // Answers stream in as Server-Sent Events: start → delta… → done | error
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let cut;
+      while ((cut = buf.indexOf("\n\n")) !== -1) {
+        const block = buf.slice(0, cut);
+        buf = buf.slice(cut + 2);
+        const event = (block.match(/^event: (.*)$/m) || [])[1];
+        const data = JSON.parse((block.match(/^data: (.*)$/m) || [, "{}"])[1]);
+        if (state.pending !== p) return;
+        const a = p.answers[id];
+        if (event === "delta") {
+          a.text += data.t;
+          if (a.status !== "streaming") { a.status = "streaming"; renderAnswers(); }
+          paintStream(id);
+        } else if (event === "done") {
+          return set({ status: "done", text: a.text, ms: data.ms, v: Date.now() });
+        } else if (event === "error") {
+          return set({ status: "error", error: data.error });
+        }
+      }
+    }
+    // stream ended without "done": keep whatever arrived
+    const a = p.answers[id];
+    if (a.text) set({ status: "done", text: a.text, v: Date.now() });
+    else set({ status: "error", error: "The connection closed before an answer arrived. Try again." });
   } catch (err) {
-    if (state.pending !== p) return;
-    p.answers[id] = { status: "error", error: navigator.onLine ? err.message : "You're offline. Reconnect and try again." };
+    if (err.name === "AbortError") return; // user asked something new
+    set({ status: "error", error: navigator.onLine ? err.message : "You're offline. Reconnect and try again." });
   }
-  renderAnswers();
+}
+
+// Re-render a streaming answer at most once per animation frame
+const painting = new Set();
+function paintStream(id) {
+  if (painting.has(id)) return;
+  painting.add(id);
+  requestAnimationFrame(() => {
+    painting.delete(id);
+    const a = state.pending?.answers[id];
+    const body = document.querySelector(`#answers .card[data-id="${id}"] .body`);
+    if (a && body && a.status === "streaming") renderMarkdown(body, a.text);
+  });
 }
 
 function adopt(id, cardEl) {
@@ -374,9 +430,10 @@ $("#askForm").addEventListener("submit", (e) => {
   if (state.pending && Object.values(state.pending.answers).some((a) => a.status === "done")
       && !confirm("You haven't adopted an answer yet. Discard these answers and ask a new question?")) return;
 
+  state.pending?.ctrl.abort();
   state.stats.asked++;
   store.set("stats", state.stats);
-  state.pending = { id: Date.now(), question, answers: {} };
+  state.pending = { id: Date.now(), question, answers: {}, ctrl: new AbortController() };
   state.pickerOpen = false;
   for (const id of state.selected) state.pending.answers[id] = { status: "loading" };
   $("#question").value = "";
@@ -403,6 +460,7 @@ $("#question").addEventListener("keydown", (e) => {
 });
 
 $("#newChat").onclick = () => {
+  state.pending?.ctrl.abort();
   state.history = [];
   state.pending = null;
   state.pickerOpen = true;
