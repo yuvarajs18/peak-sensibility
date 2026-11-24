@@ -371,7 +371,7 @@ function startServer() {
       const path = normalize(pathname === "/" || pathname === "" ? "/index.html" : pathname);
       if (path.includes("..")) return sendJSON(res, 400, { error: "bad path" });
       const file = await readFile(join(PUBLIC_DIR, path)).catch(() => null);
-      if (!file) return sendJSON(res, 404, { error: "not found" });
+      if (!file) return sendJSON(res, 404, { error: "not found", path: pathname });
       res.writeHead(200, { "content-type": MIME[extname(path)] || "application/octet-stream", "cache-control": cacheHeader(path) });
       res.end(file);
     } catch (err) {
