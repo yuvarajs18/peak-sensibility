@@ -26,7 +26,8 @@ const TIMEOUT_MS = Number(process.env.TIMEOUT_MS || 90000); // give up on a mode
 // WORKERS: how many copies of the server to run on this machine ("auto" = one per CPU core)
 const WORKERS = process.env.WORKERS === "auto" ? os.availableParallelism() : Math.max(1, Number(process.env.WORKERS || 1));
 // TRUST_PROXY: number of proxies/load balancers in front of the app. Only then is X-Forwarded-For trusted.
-const TRUST_PROXY = Number(process.env.TRUST_PROXY || 0);
+// On Vercel the app always sits behind exactly one Vercel proxy, so that is the default there.
+const TRUST_PROXY = Number(process.env.TRUST_PROXY ?? (process.env.VERCEL ? 1 : 0));
 // Limits count model calls: one question to 3 models = 3 calls.
 const limiter = createLimiter({
   redisUrl: process.env.REDIS_URL,
@@ -364,7 +365,10 @@ function startServer() {
       }
 
       // Static files
-      const path = normalize(req.url === "/" ? "/index.html" : req.url.split("?")[0]);
+      // Work from the path only (hosts like Vercel may add query strings or pass "" for the root)
+      let pathname = "/";
+      try { pathname = decodeURIComponent(new URL(req.url || "/", "http://x").pathname); } catch {}
+      const path = normalize(pathname === "/" || pathname === "" ? "/index.html" : pathname);
       if (path.includes("..")) return sendJSON(res, 400, { error: "bad path" });
       const file = await readFile(join(PUBLIC_DIR, path)).catch(() => null);
       if (!file) return sendJSON(res, 404, { error: "not found" });
