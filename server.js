@@ -17,6 +17,24 @@ if (existsSync(envPath)) {
   }
 }
 
+// "Groq" (gsk_… keys: Qwen, GPT-OSS) and "Grok" (xai-… keys) are easy to mix up.
+// Keys carry their company's prefix, so put a key in the right slot if it landed in the other one.
+(function fixGroqGrokMixup() {
+  const e = process.env;
+  const looksGroq = (k) => /^gsk_/.test(k || "");
+  const looksXai = (k) => /^xai-/.test(k || "");
+  if (looksGroq(e.XAI_API_KEY)) {
+    if (!e.GROQ_API_KEY) e.GROQ_API_KEY = e.XAI_API_KEY;
+    delete e.XAI_API_KEY; // a Groq key never works for Grok
+    console.warn("  ⚠  XAI_API_KEY holds a Groq key (gsk_…): using it for Groq (Qwen, GPT-OSS), not Grok. Rename it to GROQ_API_KEY.");
+  }
+  if (looksXai(e.GROQ_API_KEY)) {
+    if (!e.XAI_API_KEY) e.XAI_API_KEY = e.GROQ_API_KEY;
+    delete e.GROQ_API_KEY;
+    console.warn("  ⚠  GROQ_API_KEY holds an xAI key (xai-…): using it for Grok. Rename it to XAI_API_KEY.");
+  }
+})();
+
 const PORT = process.env.PORT || 3000;
 const PUBLIC_DIR = join(import.meta.dirname, "public");
 const MAX_TOKENS = Number(process.env.MAX_TOKENS || 2048);
