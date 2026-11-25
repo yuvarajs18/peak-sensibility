@@ -460,3 +460,57 @@ a { color: inherit; }
   .cam-actions .btn { flex: 1 1 auto; }
   .attach-label { display: none; }
 }
+
+
+/* ---------- Phones: compact picker, message first ---------- */
+.routes .more-toggle { display: none; }
+@media (max-width: 640px) {
+  .caption { display: none; }
+  .picker { padding-block: 14px; }
+  .picker h2 { font-size: 19px; }
+  .hint { display: none; }
+  /* models become small chips, three to a row */
+  #models { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+  .route { grid-template-columns: auto minmax(0, 1fr); gap: 8px; min-height: 48px; padding: 6px 8px; }
+  .route .mono { width: 28px; height: 28px; }
+  .route .mono img { width: 17px; height: 17px; }
+  .route .r-text small { display: none; }
+  .route .r-text strong { font-size: 14px; }
+  .route[aria-pressed="true"] { transform: none; box-shadow: 3px 3px 0 var(--ink); }
+  /* "Coming soon" models stay folded until asked for */
+  .picker:not(.show-all) .routes li.locked { display: none; }
+  .routes .more-toggle { display: block; grid-column: 1 / -1; }
+  .routes .more-toggle .btn { width: 100%; min-height: 40px; border-style: dashed; color: var(--ink-2); background: transparent; }
+  /* lead with the message, not the artwork */
+  .chat { padding-top: 22px; min-height: 0; }
+  .empty { gap: 0; padding-bottom: 24px; }
+  .empty-art { display: none; }
+  .empty h1 { font-size: 38px; line-height: 1; }
+  .lede { margin-top: 14px; font-size: 16px; }
+}
+@media (max-width: 1023px) {
+  .layout { min-height: 0; align-content: start; }
+}
+.chat > .thread:empty, .chat > .answers:empty { padding-bottom: 0; }
+@media (max-width: 640px) {
+  .route .r-text strong { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .route { padding: 6px 7px; gap: 7px; }
+  .chat { min-height: calc(100dvh - var(--header-h) - 170px); }
+}
+@media (max-width: 640px) {
+  /* chips size to their names and wrap, so no name is ever cut off */
+  #models { display: flex; flex-wrap: wrap; }
+  #models > li { flex: 1 1 auto; }
+  #models > li.more-toggle { flex-basis: 100%; }
+  .route .r-text strong { overflow: visible; text-overflow: clip; }
+}
+@media (max-width: 380px) {
+  /* very narrow phones: the Ask button shows just its arrow so the question has room */
+  .ask .ask-label { display: none; }
+  .ask { padding: 0 14px; }
+  .composer .tools { gap: 0; margin-left: 2px; }
+}
+
+/* Change / Done button sits on the title row */
+#pickerToggle { grid-row: 1; grid-column: 2; align-self: center; }
+.picker-head { column-gap: 12px; }

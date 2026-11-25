@@ -163,9 +163,22 @@ function renderModels(animate = true) {
       const t = tile(m, i);
       t.dataset.id = m.id;
       const li = document.createElement("li");
+      if (!m.enabled) li.className = "locked";
       li.appendChild(t);
       box.appendChild(li);
     });
+    // On phones, "Coming soon" models fold behind one button so the working ones fit on screen
+    const locked = list.filter((m) => !m.enabled).length;
+    if (locked) {
+      const li = document.createElement("li");
+      li.className = "more-toggle";
+      const open = $("#picker").classList.contains("show-all");
+      li.appendChild(button(open ? "Hide coming soon" : `+ ${locked} coming soon`, "line small", () => {
+        $("#picker").classList.toggle("show-all");
+        renderModels(false);
+      }));
+      box.appendChild(li);
+    }
   }
 
   const n = state.selected.size;
@@ -184,7 +197,7 @@ function renderPickerMode() {
   const open = wide.matches || !chatStarted || state.pickerOpen;
   $("#pickerBody").hidden = !open;
   $("#pickerSummary").hidden = open;
-  $("#counter").hidden = !open;
+  $("#counter").hidden = !open || (chatStarted && !wide.matches);
   const toggle = $("#pickerToggle");
   toggle.hidden = wide.matches || !chatStarted;
   toggle.textContent = open ? "Done" : "Change";
@@ -805,6 +818,15 @@ function speak(btn, body) {
   btn.querySelector("span").textContent = "Stop";
   speechSynthesis.speak(u);
 }
+
+// Short placeholder on narrow screens so it never wraps in the question box
+const narrow = matchMedia("(max-width: 480px)"), tiny = matchMedia("(max-width: 360px)");
+const setPlaceholder = () => {
+  $("#question").placeholder = tiny.matches ? "Ask…" : narrow.matches ? "Ask anything…" : "Ask anything, or tap the mic or camera…";
+};
+narrow.addEventListener("change", setPlaceholder);
+tiny.addEventListener("change", setPlaceholder);
+setPlaceholder();
 
 // ---------- Boot ----------
 (async () => {
