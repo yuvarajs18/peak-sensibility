@@ -40,6 +40,11 @@
       <symbol id="i-retry" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.2L3 16M3 21v-5h5"/></symbol>
       <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17h.01"/></symbol>
       <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4M5 4h11l-2 4 2 4H5"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></symbol>
+      <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+      <symbol id="i-flip" viewBox="0 0 24 24"><path d="M4 7h12l-3-3M20 17H8l3 3"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-8 9"/></symbol>
     </defs>
   </svg>
 
@@ -98,8 +103,25 @@
       <section id="answers" class="answers" aria-label="Answers to compare" aria-live="polite"></section>
 
       <form id="askForm" class="composer">
-        <label for="question" class="sr-only">Your question</label>
-        <textarea id="question" rows="1" placeholder="Ask anything…" required></textarea>
+        <div class="tools">
+          <button type="button" id="camBtn" class="btn icon tool" aria-label="Add a photo" title="Add a photo">
+            <svg class="i" aria-hidden="true"><use href="#i-camera"/></svg>
+          </button>
+          <button type="button" id="micBtn" class="btn icon tool" aria-label="Speak your question" aria-pressed="false" title="Speak your question" hidden>
+            <svg class="i" aria-hidden="true"><use href="#i-mic"/></svg>
+          </button>
+        </div>
+        <div class="input-wrap">
+          <div id="attach" class="attach" hidden>
+            <img id="attachImg" alt="Photo you attached" />
+            <span class="attach-label">Photo attached</span>
+            <button type="button" id="attachRemove" class="btn icon small-x" aria-label="Remove photo">
+              <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+            </button>
+          </div>
+          <label for="question" class="sr-only">Your question</label>
+          <textarea id="question" rows="1" placeholder="Ask anything, or tap the mic or camera…"></textarea>
+        </div>
         <button type="submit" id="askBtn" class="btn primary ask">
           <span class="ask-label">Ask</span>
           <svg class="i" aria-hidden="true"><use href="#i-arrow"/></svg>
@@ -173,6 +195,29 @@
     <div id="history" class="history"></div>
     <button id="clearHistory" type="button" class="btn line small danger" hidden>Clear history</button>
   </aside>
+
+  <!-- Camera window -->
+  <div id="camModal" class="cam-modal" role="dialog" aria-modal="true" aria-labelledby="camTitle" hidden>
+    <div class="cam-box">
+      <div class="cam-head">
+        <h2 id="camTitle">Take a photo</h2>
+        <button type="button" id="camClose" class="btn icon" aria-label="Close camera">
+          <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+        </button>
+      </div>
+      <div class="cam-view">
+        <video id="camVideo" playsinline autoplay muted></video>
+        <p id="camMsg" class="cam-msg" hidden></p>
+      </div>
+      <div class="cam-actions">
+        <button type="button" id="camUpload" class="btn line"><svg class="i" aria-hidden="true"><use href="#i-image"/></svg><span>Choose a photo</span></button>
+        <button type="button" id="camFlip" class="btn line" hidden><svg class="i" aria-hidden="true"><use href="#i-flip"/></svg><span>Switch camera</span></button>
+        <button type="button" id="camShoot" class="btn primary"><svg class="i" aria-hidden="true"><use href="#i-camera"/></svg><span>Take photo</span></button>
+      </div>
+      <p class="cam-note">Your photo is sent only to the AI models you picked, and isn't stored by Peak Sensibility.</p>
+    </div>
+  </div>
+  <input type="file" id="fileInput" accept="image/*" class="sr-only" tabindex="-1" aria-hidden="true" />
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>

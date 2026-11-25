@@ -90,6 +90,25 @@ async function failure(res) {
   return err;
 }
 
+// A message may carry one photo as a data URL ("data:image/jpeg;base64,...")
+function splitDataUrl(url) {
+  const m = /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/.exec(url || "");
+  return m ? { mime: m[1], data: m[2] } : null;
+}
+const toOpenAI = (m) => m.image
+  ? { role: m.role, content: [{ type: "text", text: m.content }, { type: "image_url", image_url: { url: m.image } }] }
+  : { role: m.role, content: m.content };
+const toAnthropic = (m) => {
+  const img = splitDataUrl(m.image);
+  return img
+    ? { role: m.role, content: [{ type: "image", source: { type: "base64", media_type: img.mime, data: img.data } }, { type: "text", text: m.content }] }
+    : { role: m.role, content: m.content };
+};
+const toGemini = (m) => {
+  const img = splitDataUrl(m.image);
+  return { role: m.role === "assistant" ? "model" : "user", parts: [...(img ? [{ inline_data: { mime_type: img.mime, data: img.data } }] : []), { text: m.content }] };
+};
+
 // OpenAI and every OpenAI-compatible API: OpenRouter, Groq, xAI, DeepSeek, Mistral, Perplexity…
 function openAICompatible(baseUrl, keyEnv, { maxTokens = MAX_TOKENS, tokenParam = "max_tokens", headers = {} } = {}) {
   return async (model, history, system, onDelta, signal) => {
@@ -97,7 +116,7 @@ function openAICompatible(baseUrl, keyEnv, { maxTokens = MAX_TOKENS, tokenParam 
       method: "POST",
       signal,
       headers: { "content-type": "application/json", authorization: `Bearer ${process.env[keyEnv]}`, ...headers },
-      body: JSON.stringify({ model, stream: true, [tokenParam]: maxTokens, messages: [{ role: "system", content: system }, ...history] }),
+      body: JSON.stringify({ model, stream: true, [tokenParam]: maxTokens, messages: [{ role: "system", content: system }, ...history.map(toOpenAI)] }),
     });
     if (!res.ok) throw await failure(res);
     let full = "";
@@ -117,7 +136,7 @@ async function callAnthropic(model, history, system, onDelta, signal) {
     method: "POST",
     signal,
     headers: { "content-type": "application/json", "x-api-key": process.env.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01" },
-    body: JSON.stringify({ model, max_tokens: MAX_TOKENS, system, messages: history, stream: true }),
+    body: JSON.stringify({ model, max_tokens: MAX_TOKENS, system, messages: history.map(toAnthropic), stream: true }),
   });
   if (!res.ok) throw await failure(res);
   let full = "";
@@ -137,7 +156,7 @@ async function geminiOnce(model, history, system, onDelta, signal) {
     headers: { "content-type": "application/json", "x-goog-api-key": process.env.GEMINI_API_KEY },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: system }] },
-      contents: history.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+      contents: history.map(toGemini),
       generationConfig: { maxOutputTokens: MAX_TOKENS },
     }),
   });
@@ -196,19 +215,19 @@ const callOpenRouter = openAICompatible("https://openrouter.ai/api/v1", "OPENROU
 const env = process.env;
 const PROVIDERS = [
   { id: "chatgpt",    name: "ChatGPT",    vendor: "OpenAI",     logo: "/logos/openai.svg",
-    direct: { keyEnv: "OPENAI_API_KEY", model: env.OPENAI_MODEL || "gpt-6-luna", call: openAICompatible("https://api.openai.com/v1", "OPENAI_API_KEY", { tokenParam: "max_completion_tokens" }) },
+    direct: { keyEnv: "OPENAI_API_KEY", model: env.OPENAI_MODEL || "gpt-6-luna", call: openAICompatible("https://api.openai.com/v1", "OPENAI_API_KEY", { tokenParam: "max_completion_tokens" }), vision: true },
     or: env.OR_CHATGPT || "openai/gpt-6-luna" },
   { id: "claude",     name: "Claude",     vendor: "Anthropic",  logo: "/logos/claude.svg",
-    direct: { keyEnv: "ANTHROPIC_API_KEY", model: env.CLAUDE_MODEL || "claude-haiku-5-5", call: callAnthropic },
+    direct: { keyEnv: "ANTHROPIC_API_KEY", model: env.CLAUDE_MODEL || "claude-haiku-5-5", call: callAnthropic, vision: true },
     or: env.OR_CLAUDE || "anthropic/claude-haiku-5.5" },
   { id: "gemini",     name: "Gemini",     vendor: "Google",     logo: "/logos/gemini.svg",
-    direct: { keyEnv: "GEMINI_API_KEY", model: env.GEMINI_MODEL || "gemini-flash-lite-latest", call: callGemini },
+    direct: { keyEnv: "GEMINI_API_KEY", model: env.GEMINI_MODEL || "gemini-flash-lite-latest", call: callGemini, vision: true },
     or: env.OR_GEMINI || "google/gemini-3.5-flash-lite" },
   { id: "grok",       name: "Grok",       vendor: "xAI",        logo: "/logos/grok.svg",
-    direct: { keyEnv: "XAI_API_KEY", model: env.GROK_MODEL || "grok-4.3", call: openAICompatible("https://api.x.ai/v1", "XAI_API_KEY") },
+    direct: { keyEnv: "XAI_API_KEY", model: env.GROK_MODEL || "grok-4.3", call: openAICompatible("https://api.x.ai/v1", "XAI_API_KEY"), vision: true },
     or: env.OR_GROK || "x-ai/grok-4.3" },
   { id: "perplexity", name: "Perplexity", vendor: "Searches the web", logo: "/logos/perplexity.svg",
-    direct: { keyEnv: "PERPLEXITY_API_KEY", model: env.PERPLEXITY_MODEL || "sonar", call: openAICompatible("https://api.perplexity.ai", "PERPLEXITY_API_KEY") },
+    direct: { keyEnv: "PERPLEXITY_API_KEY", model: env.PERPLEXITY_MODEL || "sonar", call: openAICompatible("https://api.perplexity.ai", "PERPLEXITY_API_KEY"), vision: true },
     or: env.OR_PERPLEXITY || "perplexity/sonar" },
   { id: "deepseek",   name: "DeepSeek",   vendor: "DeepSeek",   logo: "/logos/deepseek.svg",
     direct: { keyEnv: "DEEPSEEK_API_KEY", model: env.DEEPSEEK_MODEL || "deepseek-chat", call: openAICompatible("https://api.deepseek.com/v1", "DEEPSEEK_API_KEY") },
@@ -227,16 +246,20 @@ const PROVIDERS = [
     or: env.OR_GLM || "z-ai/glm-5.3-flash" },
   { id: "gptoss",     name: "GPT-OSS",    vendor: "OpenAI · open model", logo: "/logos/openai.svg",
     direct: { keyEnv: "GROQ_API_KEY", model: env.GROQ_MODEL || "openai/gpt-oss-120b", call: openAICompatible("https://api.groq.com/openai/v1", "GROQ_API_KEY") },
-    or: env.OR_GPTOSS || "openai/gpt-oss-120b" },
+    or: env.OR_GPTOSS || "openai/gpt-oss-120b", orVision: false },
   // Ollama runs on the server's own machine: only listed when OLLAMA_MODEL is set
   { id: "ollama",     name: "Ollama",     vendor: "Local",      logo: "/logos/ollama.svg", hiddenUnlessReady: true,
     direct: { keyEnv: "OLLAMA_MODEL", model: env.OLLAMA_MODEL || "llama3.2", call: openAICompatible("http://localhost:11434/v1", "OLLAMA_MODEL") } },
 ];
 
-// Which route a model takes right now: its own key, OpenRouter, or none
-function route(p) {
-  if (p.direct && env[p.direct.keyEnv]) return { via: "direct", model: p.direct.model, call: p.direct.call };
-  if (p.or && env.OPENROUTER_API_KEY) return { via: "openrouter", model: p.or, call: callOpenRouter };
+// Which route a model takes right now: its own key, OpenRouter, or none.
+// With a photo attached, only routes whose model can read images count.
+// (OpenRouter defaults all accept images except GPT-OSS; override with orVision if you change one.)
+function route(p, { photo = false } = {}) {
+  const directOk = p.direct && env[p.direct.keyEnv] && (!photo || p.direct.vision);
+  if (directOk) return { via: "direct", model: p.direct.model, call: p.direct.call };
+  const orOk = p.or && env.OPENROUTER_API_KEY && (!photo || p.orVision !== false);
+  if (orOk) return { via: "openrouter", model: p.or, call: callOpenRouter };
   return null;
 }
 const enabled = () => PROVIDERS.filter((p) => route(p));
@@ -256,7 +279,7 @@ async function readBody(req) {
   let raw = "";
   for await (const chunk of req) {
     raw += chunk;
-    if (raw.length > 1_000_000) throw new Error("Request too large");
+    if (raw.length > 4_000_000) throw new Error("Request too large");
   }
   return JSON.parse(raw || "{}");
 }
@@ -306,7 +329,7 @@ function startServer() {
         res.setHeader("cache-control", "public, max-age=60");
         return sendJSON(res, 200, list.map((p) => {
           const r = route(p);
-          return { id: p.id, name: p.name, vendor: p.vendor, logo: p.logo, enabled: Boolean(r), model: r?.model || p.or || p.direct?.model, via: r?.via || null };
+          return { id: p.id, name: p.name, vendor: p.vendor, logo: p.logo, enabled: Boolean(r), model: r?.model || p.or || p.direct?.model, via: r?.via || null, vision: Boolean(route(p, { photo: true })) };
         }));
       }
 
@@ -325,11 +348,17 @@ function startServer() {
           return sendJSON(res, 429, { error: msg, retryAfter: rl.retryAfterSec });
         }
 
-        const { provider, history, style } = await readBody(req);
+        const { provider, history, style, image } = await readBody(req);
         const p = PROVIDERS.find((x) => x.id === provider);
-        const r = p && route(p);
-        if (!r) return sendJSON(res, 400, { error: `${p?.name || "This model"} is not available yet.` });
         if (!Array.isArray(history) || history.length === 0 || history.length > 60) return sendJSON(res, 400, { error: "history is required" });
+        if (image && !splitDataUrl(image)) return sendJSON(res, 400, { error: "That photo couldn't be read. Try a JPG or PNG." });
+        if (image && image.length > 3_500_000) return sendJSON(res, 413, { error: "That photo is too large. Try a smaller one." });
+        if (!p || !route(p)) return sendJSON(res, 400, { error: `${p?.name || "This model"} is not available yet.` });
+        const r = route(p, { photo: Boolean(image) });
+        if (!r) return sendJSON(res, 400, { error: `${p.name} can't read photos. Pick another model or remove the photo.` });
+        // Only plain {role, content} from the client; the photo is attached to the latest question
+        const msgs = history.map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: String(m.content || "") }));
+        if (image) msgs[msgs.length - 1].image = image;
 
         // Stream the answer: event "delta" for each chunk, then "done" or "error"
         res.writeHead(200, {
@@ -348,7 +377,7 @@ function startServer() {
         const started = Date.now();
         let firstMs = null;
         try {
-          await r.call(r.model, history, systemFor(style), (t) => {
+          await r.call(r.model, msgs, systemFor(style), (t) => {
             if (firstMs === null) firstMs = Date.now() - started;
             send("delta", { t });
           }, signal);

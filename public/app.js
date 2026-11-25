@@ -248,7 +248,14 @@ function renderAnswers() {
     box.dataset.q = p.id;
     const q = document.createElement("div");
     q.className = "msg user";
-    q.textContent = p.question;
+    if (p.image) {
+      const img = document.createElement("img");
+      img.className = "q-photo";
+      img.src = p.image;
+      img.alt = "Photo sent with the question";
+      q.appendChild(img);
+    }
+    q.appendChild(document.createTextNode(p.question));
     const grid = document.createElement("div");
     grid.className = "grid";
     box.append(q, grid);
@@ -305,6 +312,7 @@ function renderAnswers() {
       }, "copy");
       footer.append(
         copy,
+        button("Listen", "line small listen", (e) => speak(e.currentTarget, body), "speaker"),
         button("Retry", "line small", () => ask(id), "retry"),
         button("Adopt", "primary small", () => adopt(id, fresh), "flag"),
       );
@@ -325,6 +333,10 @@ function updateAskButton() {
 // ---------- Actions ----------
 async function ask(id) {
   const p = state.pending;
+  if (p.image && !modelById(id)?.vision) {
+    p.answers[id] = { status: "error", error: `${modelById(id)?.name || "This model"} can't read photos. Its answer is skipped for this question.` };
+    return renderAnswers();
+  }
   p.answers[id] = { status: "loading", text: "" };
   renderAnswers();
 
@@ -337,7 +349,7 @@ async function ask(id) {
     const res = await fetch("/api/ask", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ provider: id, history, style: state.profile.style }),
+      body: JSON.stringify({ provider: id, history, style: state.profile.style, ...(p.image && { image: p.image }) }),
       signal: p.ctrl.signal,
     });
     // Errors (rate limit, unknown model…) come back as plain JSON
@@ -402,9 +414,9 @@ function adopt(id, cardEl) {
   cardEl.classList.add("chosen");
   cardEl.closest(".grid").querySelectorAll(".card:not(.chosen)").forEach((c) => c.classList.add("dismiss"));
   setTimeout(() => {
-    state.history.push({ role: "user", content: p.question });
+    state.history.push({ role: "user", content: p.image ? `${p.question}\n[I attached a photo with this question]` : p.question });
     state.history.push({ role: "assistant", content: p.answers[id].text, by: id });
-    state.log.unshift({ q: p.question, a: p.answers[id].text.slice(0, 6000), by: id, t: Date.now() });
+    state.log.unshift({ q: (p.image ? "📷 " : "") + p.question, a: p.answers[id].text.slice(0, 6000), by: id, t: Date.now() });
     state.log = state.log.slice(0, 50);
     store.set("log", state.log);
     state.pending = null;
@@ -420,7 +432,8 @@ function adopt(id, cardEl) {
 
 $("#askForm").addEventListener("submit", (e) => {
   e.preventDefault();
-  const question = $("#question").value.trim();
+  stopListening();
+  const question = $("#question").value.trim() || (state.image ? "What's in this photo? Explain it." : "");
   if (!question) return $("#question").focus();
   if (!state.selected.size) {
     state.pickerOpen = true;
@@ -433,7 +446,8 @@ $("#askForm").addEventListener("submit", (e) => {
   state.pending?.ctrl.abort();
   state.stats.asked++;
   store.set("stats", state.stats);
-  state.pending = { id: Date.now(), question, answers: {}, ctrl: new AbortController() };
+  state.pending = { id: Date.now(), question, image: state.image, answers: {}, ctrl: new AbortController() };
+  setPhoto(null);
   state.pickerOpen = false;
   for (const id of state.selected) state.pending.answers[id] = { status: "loading" };
   $("#question").value = "";
@@ -461,6 +475,8 @@ $("#question").addEventListener("keydown", (e) => {
 
 $("#newChat").onclick = () => {
   state.pending?.ctrl.abort();
+  if ("speechSynthesis" in window) { speechSynthesis.cancel(); resetSpeakBtn(); }
+  setPhoto(null);
   state.history = [];
   state.pending = null;
   state.pickerOpen = true;
@@ -623,6 +639,172 @@ $("#resetStats").onclick = () => {
   renderStats();
   toast("Stats reset");
 };
+
+// ---------- Photo: camera or file ----------
+// Photos are shrunk to at most 1280px and JPEG-compressed before sending (fast uploads, lower cost)
+function shrinkToDataUrl(source, w, h) {
+  const scale = Math.min(1, 1280 / Math.max(w, h));
+  const c = document.createElement("canvas");
+  c.width = Math.round(w * scale);
+  c.height = Math.round(h * scale);
+  c.getContext("2d").drawImage(source, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.85);
+}
+
+function setPhoto(dataUrl) {
+  state.image = dataUrl;
+  $("#attach").hidden = !dataUrl;
+  $("#attachImg").src = dataUrl || "";
+  if (dataUrl) {
+    const noVision = [...state.selected].map(modelById).filter((m) => m && !m.vision).map((m) => m.name);
+    if (noVision.length) toast(`${noVision.join(", ")} can't read photos and will skip this question.`);
+    $("#question").focus();
+  }
+}
+$("#attachRemove").onclick = () => setPhoto(null);
+
+let camStream = null, camFacing = "environment", camLastFocus = null;
+async function startCamera() {
+  stopCamera();
+  const msg = $("#camMsg");
+  msg.hidden = true;
+  $("#camShoot").disabled = true;
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: camFacing, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    $("#camVideo").srcObject = camStream;
+    $("#camShoot").disabled = false;
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+    $("#camFlip").hidden = cams.length < 2;
+  } catch (err) {
+    msg.hidden = false;
+    msg.textContent = err.name === "NotAllowedError"
+      ? "Camera access was blocked. Allow the camera in your browser's site settings, or choose a photo instead."
+      : "No camera was found. You can choose a photo instead.";
+  }
+}
+function stopCamera() {
+  camStream?.getTracks().forEach((t) => t.stop());
+  camStream = null;
+}
+function openCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) return $("#fileInput").click(); // no camera API: pick a file
+  camLastFocus = document.activeElement;
+  $("#camModal").hidden = false;
+  $("#camShoot").focus();
+  startCamera();
+}
+function closeCamera() {
+  stopCamera();
+  $("#camModal").hidden = true;
+  (camLastFocus || $("#camBtn")).focus();
+}
+$("#camBtn").onclick = openCamera;
+$("#camClose").onclick = closeCamera;
+$("#camModal").addEventListener("click", (e) => { if (e.target.id === "camModal") closeCamera(); });
+$("#camModal").addEventListener("keydown", (e) => { if (e.key === "Escape") closeCamera(); });
+$("#camFlip").onclick = () => { camFacing = camFacing === "environment" ? "user" : "environment"; startCamera(); };
+$("#camShoot").onclick = () => {
+  const v = $("#camVideo");
+  if (!v.videoWidth) return;
+  setPhoto(shrinkToDataUrl(v, v.videoWidth, v.videoHeight));
+  closeCamera();
+  toast("Photo added. Ask your question about it.");
+};
+$("#camUpload").onclick = () => { closeCamera(); $("#fileInput").click(); };
+$("#fileInput").addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  if (!file.type.startsWith("image/")) return toast("That file isn't an image. Try a JPG or PNG.");
+  const img = new Image();
+  img.onload = () => { setPhoto(shrinkToDataUrl(img, img.naturalWidth, img.naturalHeight)); URL.revokeObjectURL(img.src); };
+  img.onerror = () => toast("That photo couldn't be opened. Try a JPG or PNG.");
+  img.src = URL.createObjectURL(file);
+});
+// paste a screenshot straight into the question box
+$("#question").addEventListener("paste", (e) => {
+  const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"));
+  if (!item) return;
+  e.preventDefault();
+  const img = new Image();
+  img.onload = () => { setPhoto(shrinkToDataUrl(img, img.naturalWidth, img.naturalHeight)); URL.revokeObjectURL(img.src); };
+  img.src = URL.createObjectURL(item.getAsFile());
+});
+
+// ---------- Voice input: speak your question ----------
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, recBase = "";
+function stopListening() {
+  if (rec) { rec.onend = null; rec.stop(); rec = null; }
+  $("#micBtn").setAttribute("aria-pressed", "false");
+  $("#micBtn").classList.remove("live");
+}
+if (Recognition) {
+  $("#micBtn").hidden = false;
+  $("#micBtn").onclick = () => {
+    if (rec) return stopListening();
+    rec = new Recognition();
+    rec.lang = navigator.language || "en-US";
+    rec.interimResults = true;
+    rec.continuous = true;
+    recBase = $("#question").value.trim();
+    rec.onresult = (e) => {
+      let finalText = "", interim = "";
+      for (const r of e.results) (r.isFinal ? (finalText += r[0].transcript) : (interim += r[0].transcript));
+      $("#question").value = [recBase, finalText + interim].filter(Boolean).join(" ").trim();
+      autoGrow();
+    };
+    rec.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") toast("Microphone access was blocked. Allow it in your browser's site settings.");
+      else if (e.error === "no-speech") toast("Didn't catch that. Tap the mic and try again.");
+      stopListening();
+    };
+    rec.onend = () => stopListening();
+    rec.start();
+    $("#micBtn").setAttribute("aria-pressed", "true");
+    $("#micBtn").classList.add("live");
+    toast("Listening… tap the mic again to stop.");
+  };
+}
+
+// ---------- Voice output: read an answer aloud ----------
+function speakableText(body) {
+  const clone = body.cloneNode(true);
+  // Replace each formula with simple spoken words from its LaTeX source
+  clone.querySelectorAll(".katex").forEach((k) => {
+    const tex = k.querySelector("annotation")?.textContent || k.textContent;
+    const said = tex
+      .replace(/\\frac\{([^}]*)\}\{([^}]*)\}/g, "$1 over $2")
+      .replace(/\^\{?2\}?/g, " squared").replace(/\^\{?3\}?/g, " cubed").replace(/\^\{?([^}\s]+)\}?/g, " to the power $1")
+      .replace(/\\sqrt\{([^}]*)\}/g, "square root of $1").replace(/\\(times|cdot)/g, " times ").replace(/\\pm/g, " plus or minus ")
+      .replace(/\\[a-zA-Z]+/g, " ").replace(/[{}]/g, "").replace(/-/g, " minus ").replace(/=/g, " equals ");
+    k.replaceWith(document.createTextNode(` ${said} `));
+  });
+  clone.querySelectorAll("pre").forEach((p) => p.replaceWith(document.createTextNode(" (code block) ")));
+  return clone.innerText.replace(/\s+/g, " ").trim();
+}
+let speakingBtn = null;
+function resetSpeakBtn() {
+  if (!speakingBtn) return;
+  speakingBtn.querySelector("use").setAttribute("href", "#i-speaker");
+  speakingBtn.querySelector("span").textContent = "Listen";
+  speakingBtn = null;
+}
+function speak(btn, body) {
+  if (!("speechSynthesis" in window)) return toast("Your browser can't read answers aloud.");
+  const wasThis = speakingBtn === btn;
+  speechSynthesis.cancel();
+  resetSpeakBtn();
+  if (wasThis) return; // second tap stops
+  const u = new SpeechSynthesisUtterance(speakableText(body));
+  u.lang = navigator.language || "en-US";
+  u.rate = 1;
+  u.onend = u.onerror = () => { if (speakingBtn === btn) resetSpeakBtn(); };
+  speakingBtn = btn;
+  btn.querySelector("use").setAttribute("href", "#i-stop");
+  btn.querySelector("span").textContent = "Stop";
+  speechSynthesis.speak(u);
+}
 
 // ---------- Boot ----------
 (async () => {
