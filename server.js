@@ -204,9 +204,42 @@ async function callGemini(model, history, system, onDelta, signal) {
 }
 
 // One OpenRouter key reaches almost every model. Used whenever a company's own key isn't set.
-const callOpenRouter = openAICompatible("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", {
+// If the key is disabled, deleted or out of credit, OpenRouter models show "Coming soon"
+// instead of failing: the key is checked at startup, every 10 minutes, and whenever
+// OpenRouter refuses a request with 401/402/403.
+const openRouter = { ok: Boolean(process.env.OPENROUTER_API_KEY), checkedAt: 0, reason: "" };
+async function checkOpenRouter() {
+  if (!process.env.OPENROUTER_API_KEY) return (openRouter.ok = false);
+  try {
+    const r = await fetch("https://openrouter.ai/api/v1/key", {
+      headers: { authorization: `Bearer ${process.env.OPENROUTER_API_KEY}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    openRouter.ok = r.ok;
+    openRouter.reason = r.ok ? "" : `key refused (${r.status})`;
+  } catch {
+    // network hiccup: keep the previous state rather than switching models off
+  }
+  openRouter.checkedAt = Date.now();
+  return openRouter.ok;
+}
+checkOpenRouter().then((ok) => {
+  if (process.env.OPENROUTER_API_KEY && !ok) console.warn(`  ⚠  OpenRouter ${openRouter.reason}: its models will show "Coming soon".`);
+});
+// (the startup log in startServer waits for this check too)
+setInterval(checkOpenRouter, 10 * 60_000).unref();
+
+const openRouterCall = openAICompatible("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", {
   headers: { "X-Title": "Peak Sensibility", ...(process.env.PUBLIC_URL && { "HTTP-Referer": process.env.PUBLIC_URL }) },
 });
+async function callOpenRouter(...args) {
+  try {
+    return await openRouterCall(...args);
+  } catch (err) {
+    if ([401, 402, 403].includes(err.status)) { openRouter.ok = false; openRouter.reason = `key refused (${err.status})`; }
+    throw err;
+  }
+}
 
 // ---------- Model roster ----------
 // Each model uses its company's own key when set ("direct"), otherwise OpenRouter ("or").
@@ -258,7 +291,7 @@ const PROVIDERS = [
 function route(p, { photo = false } = {}) {
   const directOk = p.direct && env[p.direct.keyEnv] && (!photo || p.direct.vision);
   if (directOk) return { via: "direct", model: p.direct.model, call: p.direct.call };
-  const orOk = p.or && env.OPENROUTER_API_KEY && (!photo || p.orVision !== false);
+  const orOk = p.or && env.OPENROUTER_API_KEY && openRouter.ok && (!photo || p.orVision !== false);
   if (orOk) return { via: "openrouter", model: p.or, call: callOpenRouter };
   return null;
 }
@@ -325,8 +358,9 @@ function startServer() {
       }
 
       if (req.method === "GET" && req.url === "/api/models") {
+        if (process.env.OPENROUTER_API_KEY && !openRouter.checkedAt) await checkOpenRouter();
         const list = PROVIDERS.filter((p) => !p.hiddenUnlessReady || route(p));
-        res.setHeader("cache-control", "public, max-age=60");
+        res.setHeader("cache-control", "no-cache");
         return sendJSON(res, 200, list.map((p) => {
           const r = route(p);
           return { id: p.id, name: p.name, vendor: p.vendor, logo: p.logo, enabled: Boolean(r), model: r?.model || p.or || p.direct?.model, via: r?.via || null, vision: Boolean(route(p, { photo: true })) };
@@ -415,8 +449,9 @@ function startServer() {
   server.headersTimeout = 30_000;
   server.keepAliveTimeout = 65_000; // longer than typical load balancer idle timeouts (60s)
 
-  server.listen(PORT, () => {
+  server.listen(PORT, async () => {
     if (cluster.isWorker && cluster.worker.id !== 1) return; // only log once
+    await checkOpenRouter(); // so the list below reflects whether the OpenRouter key works
     const list = enabled();
     console.log(`\n  ⛰  Peak Sensibility running at http://localhost:${PORT}`);
     console.log(list.length
