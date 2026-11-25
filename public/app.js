@@ -12,7 +12,7 @@ const reduceMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matche
 
 const state = {
   models: [],                                   // [{id, tier, name, vendor, color, model, enabled}]
-  selected: new Set(store.get("selected", [])), // ids to ask (max 3)
+  selected: new Set(),                          // ids to ask (max 3); starts empty so each visitor chooses
   history: [],                                  // adopted conversation only
   pending: null,                                // { id, question, answers: {id: {status, text, ms, error}} }
   pickerOpen: true,
@@ -148,7 +148,6 @@ function toggleModel(m, el) {
     }
     state.selected.add(m.id);
   }
-  store.set("selected", [...state.selected]);
   renderModels(false);
   // keep keyboard focus on the same tile after re-render
   document.querySelector(`.route[data-id="${m.id}"]`)?.focus();
@@ -439,7 +438,9 @@ $("#askForm").addEventListener("submit", (e) => {
   if (!state.selected.size) {
     state.pickerOpen = true;
     renderPickerMode();
-    return toast("Pick at least one model first.");
+    $("#picker").scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
+    shake($("#models"));
+    return toast("Pick at least one model first (up to 3).");
   }
   if (state.pending && Object.values(state.pending.answers).some((a) => a.status === "done")
       && !confirm("You haven't adopted an answer yet. Discard these answers and ask a new question?")) return;
@@ -830,11 +831,8 @@ setPlaceholder();
     return;
   }
 
-  // Keep only valid saved picks; otherwise preselect the first 3 models that work
-  const usable = new Set(state.models.filter((m) => m.enabled).map((m) => m.id));
-  state.selected = new Set([...state.selected].filter((id) => usable.has(id)).slice(0, MAX_MODELS));
-  if (!state.selected.size) state.models.filter((m) => m.enabled).slice(0, MAX_MODELS).forEach((m) => state.selected.add(m.id));
-  store.set("selected", [...state.selected]);
+  // No model is pre-selected: the visitor picks their own
+  try { localStorage.removeItem("ps.selected"); } catch {}
   renderModels(true);
   renderEmpty();
 
