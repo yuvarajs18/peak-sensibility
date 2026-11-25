@@ -167,18 +167,6 @@ function renderModels(animate = true) {
       li.appendChild(t);
       box.appendChild(li);
     });
-    // On phones, "Coming soon" models fold behind one button so the working ones fit on screen
-    const locked = list.filter((m) => !m.enabled).length;
-    if (locked) {
-      const li = document.createElement("li");
-      li.className = "more-toggle";
-      const open = $("#picker").classList.contains("show-all");
-      li.appendChild(button(open ? "Hide coming soon" : `+ ${locked} coming soon`, "line small", () => {
-        $("#picker").classList.toggle("show-all");
-        renderModels(false);
-      }));
-      box.appendChild(li);
-    }
   }
 
   const n = state.selected.size;

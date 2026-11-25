@@ -514,3 +514,23 @@ a { color: inherit; }
 /* Change / Done button sits on the title row */
 #pickerToggle { grid-row: 1; grid-column: 2; align-self: center; }
 .picker-head { column-gap: 12px; }
+
+/* Phones: every model stays visible like on desktop, "Coming soon" with a lock, in two compact columns */
+@media (max-width: 640px) {
+  #models { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  #models > li { flex: none; }
+  .picker:not(.show-all) .routes li.locked { display: list-item; }
+  .route { grid-template-columns: auto minmax(0, 1fr) auto; min-height: 52px; padding: 6px 8px; gap: 8px; }
+  .route .state { display: grid; width: 20px; height: 20px; }
+  .route .r-text small { display: block; font-size: 11px; }
+  .route .r-text strong { font-size: 14px; overflow: hidden; text-overflow: ellipsis; }
+  .routes .more-toggle { display: none; }
+}
+@media (max-width: 340px) {
+  .route { gap: 6px; padding: 6px; }
+  .route .mono { width: 24px; height: 24px; }
+  .route .mono img { width: 15px; height: 15px; }
+  .route .r-text strong { font-size: 13px; }
+  .route .r-text small { font-size: 10px; letter-spacing: 0; }
+  .route .state { width: 18px; height: 18px; }
+}
